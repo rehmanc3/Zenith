@@ -1,9 +1,9 @@
-name: Build Zenith 26.3 with async resource packs
+name: Build Zenith 26.3 with voice rejoin and async packs
 
 on:
   workflow_dispatch:
   push:
-    branches: [resourcepack-async-26.3]
+    branches: [voice-rejoin-26.3]
 
 permissions:
   contents: read
@@ -189,6 +189,194 @@ jobs:
           git apply /tmp/zenith-resourcepack-async.patch
           git diff --check
 
+      - name: Apply owner-only voice chat rejoin fix
+        shell: bash
+        run: |
+          cat > /tmp/voice.patch <<'PATCH'
+          diff --git a/src/main/java/com/zenith/network/UserAuthTask.java b/src/main/java/com/zenith/network/UserAuthTask.java
+          index ce453d0..93fc270 100644
+          --- a/src/main/java/com/zenith/network/UserAuthTask.java
+          +++ b/src/main/java/com/zenith/network/UserAuthTask.java
+          @@ -37,6 +37,7 @@ public void run() {
+                           return;
+                       }
+                       profile = response.get();
+          +            session.setVerifiedVoiceOwnerId(profile.getId());
+                   } else {
+                       if (CONFIG.server.verifyUsers) {
+                           this.session.disconnect("No encryption key!");
+          diff --git a/src/main/java/com/zenith/network/client/ClientSession.java b/src/main/java/com/zenith/network/client/ClientSession.java
+          index ba21b52..86d73bd 100644
+          --- a/src/main/java/com/zenith/network/client/ClientSession.java
+          +++ b/src/main/java/com/zenith/network/client/ClientSession.java
+          @@ -28,6 +28,7 @@
+           import org.geysermc.mcprotocollib.protocol.data.ProtocolState;
+           import org.geysermc.mcprotocollib.protocol.data.game.chunk.PalettedWorldState;
+           import org.geysermc.mcprotocollib.protocol.data.handshake.HandshakeIntent;
+          +import org.geysermc.mcprotocollib.protocol.packet.common.clientbound.ClientboundCustomPayloadPacket;
+           import org.geysermc.mcprotocollib.protocol.packet.handshake.serverbound.ClientIntentionPacket;
+           import org.geysermc.mcprotocollib.protocol.packet.login.serverbound.ServerboundHelloPacket;
+           
+          @@ -59,6 +60,7 @@ public class ClientSession extends TcpClientSession {
+               // profile we logged in with
+               // MC servers can send a different profile back, which will be stored in `CACHE.getProfileCache()`
+               private final GameProfile profile;
+          +    private final VoiceChatSession voiceChat = new VoiceChatSession(this);
+               private final String accessToken;
+               private int protocolVersionId;
+               private static final ClientTickManager clientTickManager = new ClientTickManager();
+          @@ -84,6 +86,7 @@ public void setOnline(final boolean online) {
+               }
+           
+               public void setDisconnected(final boolean disconnected) {
+          +        if (disconnected) voiceChat.clear();
+                   this.disconnected = disconnected;
+                   setOnline(false);
+               }
+          @@ -135,6 +138,7 @@ public void callPacketReceived(Packet packet) {
+                       var state = this.getPacketProtocol().getInboundState();
+                       final Packet p = PacketCodecRegistries.CLIENT_REGISTRY.handleInbound(packet, this);
+                       if (p != null && (state == ProtocolState.GAME || state == ProtocolState.CONFIGURATION)) {
+          +                if (p instanceof ClientboundCustomPayloadPacket payload && voiceChat.receive(payload)) return;
+                           // sends on each connection's own event loop
+                           var connections = Proxy.getInstance().getActiveConnections().getArray();
+                           for (int i = 0; i < connections.length; i++) {
+          diff --git a/src/main/java/com/zenith/network/client/VoiceChatSession.java b/src/main/java/com/zenith/network/client/VoiceChatSession.java
+          new file mode 100644
+          index 0000000..91d060f
+          --- /dev/null
+          +++ b/src/main/java/com/zenith/network/client/VoiceChatSession.java
+          @@ -0,0 +1,81 @@
+          +package com.zenith.network.client;
+          +
+          +import com.zenith.Proxy;
+          +import com.zenith.network.server.ServerSession;
+          +import net.kyori.adventure.key.Key;
+          +import org.geysermc.mcprotocollib.protocol.data.ProtocolState;
+          +import org.geysermc.mcprotocollib.protocol.packet.common.clientbound.ClientboundCustomPayloadPacket;
+          +import org.geysermc.mcprotocollib.protocol.packet.common.serverbound.ServerboundCustomPayloadPacket;
+          +
+          +import java.nio.ByteBuffer;
+          +import java.util.Arrays;
+          +import java.util.concurrent.TimeUnit;
+          +
+          +import static com.zenith.Globals.CLIENT_LOG;
+          +
+          +/** One upstream game connection. Never persist or log the voice payload. */
+          +public final class VoiceChatSession {
+          +    private static final Key REQUEST = Key.key("voicechat:request_secret");
+          +    private static final Key SECRET = Key.key("voicechat:secret");
+          +    private final ClientSession upstream;
+          +    private Integer version;
+          +    private byte[] latest;
+          +    private long revision;
+          +
+          +    VoiceChatSession(ClientSession upstream) {
+          +        this.upstream = upstream;
+          +    }
+          +
+          +    private boolean isOwner(ServerSession player) {
+          +        var proxy = Proxy.getInstance();
+          +        return proxy.getClient() == upstream && upstream.isConnected()
+          +            && player != null && player == proxy.getActivePlayer()
+          +            && player.isConnected() && !player.isSpectator()
+          +            && player.getPacketProtocol().getOutboundState() == ProtocolState.GAME
+          +            && player.getVerifiedVoiceOwnerId() != null
+          +            && player.getVerifiedVoiceOwnerId().equals(upstream.getProfile().getId());
+          +    }
+          +
+          +    // Called on the downstream event loop. Always give the real server first chance.
+          +    public synchronized boolean allowRequest(ServerSession player, ServerboundCustomPayloadPacket packet) {
+          +        if (!REQUEST.equals(packet.getChannel())) return true;
+          +        if (!isOwner(player) || packet.getData().length != Integer.BYTES) return false;
+          +        int requested = ByteBuffer.wrap(packet.getData()).getInt();
+          +        if (version == null || version != requested) {
+          +            clear();
+          +            version = requested;
+          +        }
+          +        long request = ++revision;
+          +        if (latest != null) {
+          +            player.getEventLoop().schedule(() -> deliver(player, request, true), 1500, TimeUnit.MILLISECONDS);
+          +        }
+          +        return true;
+          +    }
+          +
+          +    // A timeout can rotate the server's secret while there are no downstream clients.
+          +    public synchronized boolean receive(ClientboundCustomPayloadPacket packet) {
+          +        if (!SECRET.equals(packet.getChannel())) return false;
+          +        if (version == null || packet.getData().length == 0 || packet.getData().length > 131072) return true;
+          +        if (latest != null) Arrays.fill(latest, (byte) 0);
+          +        latest = packet.getData().clone();
+          +        long response = ++revision;
+          +        var player = Proxy.getInstance().getActivePlayer();
+          +        if (player != null) {
+          +            player.getEventLoop().execute(() -> deliver(player, response, false));
+          +        }
+          +        return true; // Never broadcast a voice credential to spectators.
+          +    }
+          +
+          +    private synchronized void deliver(ServerSession player, long expected, boolean fallback) {
+          +        if (revision != expected || latest == null || !isOwner(player)) return;
+          +        player.send(new ClientboundCustomPayloadPacket(SECRET, latest.clone()));
+          +        if (fallback) CLIENT_LOG.info("Restored Simple Voice Chat handshake for returning controller");
+          +    }
+          +
+          +    public synchronized void clear() {
+          +        ++revision;
+          +        version = null;
+          +        if (latest != null) Arrays.fill(latest, (byte) 0);
+          +        latest = null;
+          +    }
+          +}
+          diff --git a/src/main/java/com/zenith/network/client/handler/incoming/CStartConfigurationHandler.java b/src/main/java/com/zenith/network/client/handler/incoming/CStartConfigurationHandler.java
+          index 7395a5e..4e95ced 100644
+          --- a/src/main/java/com/zenith/network/client/handler/incoming/CStartConfigurationHandler.java
+          +++ b/src/main/java/com/zenith/network/client/handler/incoming/CStartConfigurationHandler.java
+          @@ -14,6 +14,7 @@ public class CStartConfigurationHandler implements PacketHandler<ClientboundStar
+               @Override
+               public ClientboundStartConfigurationPacket apply(final ClientboundStartConfigurationPacket packet, final ClientSession session) {
+                   EVENT_BUS.post(ClientConfigurationEvent.Entering.INSTANCE);
+          +        session.getVoiceChat().clear();
+                   session.setOnline(false);
+                   session.switchInboundState(ProtocolState.CONFIGURATION);
+                   if (!Proxy.getInstance().hasActivePlayer()) {
+          diff --git a/src/main/java/com/zenith/network/server/ServerSession.java b/src/main/java/com/zenith/network/server/ServerSession.java
+          index db57a75..0cb9088 100644
+          --- a/src/main/java/com/zenith/network/server/ServerSession.java
+          +++ b/src/main/java/com/zenith/network/server/ServerSession.java
+          @@ -34,6 +34,7 @@
+           import org.geysermc.mcprotocollib.protocol.data.game.scoreboard.TeamColor;
+           import org.geysermc.mcprotocollib.protocol.packet.common.clientbound.ClientboundDisconnectPacket;
+           import org.geysermc.mcprotocollib.protocol.packet.common.clientbound.ClientboundTransferPacket;
+          +import org.geysermc.mcprotocollib.protocol.packet.common.serverbound.ServerboundCustomPayloadPacket;
+           import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.ClientboundSystemChatPacket;
+           import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.entity.ClientboundRemoveEntitiesPacket;
+           import org.geysermc.mcprotocollib.protocol.packet.ingame.clientbound.entity.ClientboundSetEntityDataPacket;
+          @@ -73,6 +74,7 @@ public class ServerSession extends TcpServerSession {
+               // as requested by the player during login. may not be the same as what mojang api returns
+               private final UUID defaultUUID = UUID.randomUUID();
+               private UUID loginProfileUUID = defaultUUID;
+          +    private volatile @Nullable UUID verifiedVoiceOwnerId;
+               private int protocolVersionId; // as reported by the client when they connected
+               private String connectingServerAddress; // as reported by the client when they connected
+               private int connectingServerPort; // as reported by the client when they connected
+          @@ -168,7 +170,10 @@ public void callPacketReceived(Packet packet) {
+                       p = PacketCodecRegistries.SERVER_REGISTRY.handleInbound(p, this);
+                       if (p != null && !isSpectator() && (state == ProtocolState.GAME || state == ProtocolState.CONFIGURATION)) {
+                           if (state == ProtocolState.CONFIGURATION && !isConfigured()) return;
+          -                Proxy.getInstance().getClient().sendAsync(p);
+          +                var upstream = Proxy.getInstance().getClient();
+          +                if (p instanceof ServerboundCustomPayloadPacket payload
+          +                    && !upstream.getVoiceChat().allowRequest(this, payload)) return;
+          +                upstream.sendAsync(p);
+                       }
+                   } catch (final Exception e) {
+                       SERVER_LOG.error("Failed handling Received packet: {}", packet.getClass().getSimpleName(), e);
+          PATCH
+          git apply --check /tmp/voice.patch
+          git apply /tmp/voice.patch
+          git diff --check
+
       - name: Set up GraalVM (build machine only)
         uses: graalvm/setup-graalvm@v1
         with:
@@ -212,15 +400,16 @@ jobs:
             if [ -f "$lib" ]; then cp "$lib" package/; fi
           done
           cp /tmp/zenith-resourcepack-async.patch package/
+          cp /tmp/voice.patch package/
           cp LICENSE package/
-          printf '%s\n' 'Base: https://github.com/rfresh2/ZenithProxy/commit/057a1bb761265a9217adeeddeb94878a8d0d5589' 'Apply the enclosed async patch to the base to reproduce the source.' > package/SOURCE.txt
+          printf '%s\n' 'Base: https://github.com/rfresh2/ZenithProxy/commit/057a1bb761265a9217adeeddeb94878a8d0d5589' 'Apply zenith-resourcepack-async.patch then voice.patch to the base.' > package/SOURCE.txt
           tar -czf ZenithProxy-resourcepack-async-linux.tar.gz -C package .
           sha256sum ZenithProxy-resourcepack-async-linux.tar.gz > ZenithProxy-resourcepack-async-linux.tar.gz.sha256
 
       - name: Upload download bundle
         uses: actions/upload-artifact@v7
         with:
-          name: ZenithProxy-3.8.3-linux-26.3.0-resourcepack-async
+          name: ZenithProxy-3.8.3-linux-26.3.0-voice-rejoin
           path: |
             ZenithProxy-resourcepack-async-linux.tar.gz
             ZenithProxy-resourcepack-async-linux.tar.gz.sha256
